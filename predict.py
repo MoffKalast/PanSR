@@ -19,7 +19,6 @@ from PIL import Image
 from tqdm import tqdm
 
 from detectron2.config import get_cfg
-from detectron2.data import MetadataCatalog
 from detectron2.data.detection_utils import read_image
 from detectron2.engine.defaults import DefaultPredictor
 from detectron2.projects.deeplab import add_deeplab_config
@@ -78,7 +77,7 @@ def main():
         cfg = build_cfg(args.config_file, args.weights, args.opts)
         predictor = DefaultPredictor(cfg)
 
-    metadata = MetadataCatalog.get(cfg.DATASETS.TEST[0] if len(cfg.DATASETS.TEST) else "__unused")
+    metadata = predictor.model.metadata
 
     inputs = args.input
     if len(inputs) == 1:

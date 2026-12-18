@@ -26,7 +26,8 @@ class CopyPaste:
                  scale_ranges=[(20,512)],
                  max_scale=1.2,
                  rotation_range=(-30,30),
-                 water_id=3):
+                 water_id=3,
+                 category_map=None):
         """
         Args:
             objects_dir (str): path to directory with objects
@@ -39,6 +40,8 @@ class CopyPaste:
         super().__init__()
 
         self.objects = self._get_objects(objects_dir)
+        if category_map is not None:
+            self.objects = [dict(o, **{'class': category_map[o['class']]}) for o in self.objects if o['class'] in category_map]
 
         self.num_ranges = num_ranges
         self.scale_ranges = scale_ranges

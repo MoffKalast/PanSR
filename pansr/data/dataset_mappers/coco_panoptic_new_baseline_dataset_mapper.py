@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from detectron2.config import configurable
+from detectron2.data import MetadataCatalog
 from detectron2.data import detection_utils as utils
 from detectron2.data import transforms as T
 from detectron2.data.transforms import TransformGen
@@ -117,6 +118,7 @@ class COCOPanopticNewBaselineDatasetMapper:
                 max_scale=cfg.INPUT.COPY_PASTE.MAX_SCALE,
                 rotation_range=cfg.INPUT.COPY_PASTE.ROTATION_RANGE,
                 water_id=cfg.INPUT.COPY_PASTE.WATER_ID,
+                category_map=MetadataCatalog.get(cfg.DATASETS.TRAIN[0]).thing_dataset_id_to_contiguous_id,
             )
 
         ret = {

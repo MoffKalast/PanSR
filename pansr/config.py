@@ -52,10 +52,13 @@ def add_pansr_config(cfg):
     # optimizer
     cfg.SOLVER.OPTIMIZER = "ADAMW"
     cfg.SOLVER.BACKBONE_MULTIPLIER = 0.1
+    cfg.SOLVER.CHECKPOINTS_TO_KEEP = 2
+    cfg.SOLVER.BEST_METRIC = "panoptic_seg/PQ"
 
     # PanSR model config
     cfg.MODEL.PanSR = CN()
     cfg.MODEL.PanSR.LEARN_TGT = False
+    cfg.MODEL.PanSR.CLASS_CONFIG = "lars_v1.yaml"
 
     # loss
     cfg.MODEL.PanSR.PANO_BOX_LOSS = False
@@ -131,6 +134,12 @@ def add_pansr_config(cfg):
     cfg.MODEL.PanSR.TEST.SEM_SEG_POSTPROCESSING_BEFORE_INFERENCE = False
     cfg.MODEL.PanSR.TEST.PANO_TRANSFORM_EVAL = True
     cfg.MODEL.PanSR.TEST.PANO_TEMPERATURE = 0.06
+    cfg.MODEL.PanSR.TEST.BOX_NMS_THRESHOLD = 0.75
+    cfg.MODEL.PanSR.TEST.MASK_NMS_THRESHOLD = 0.8
+    cfg.MODEL.PanSR.TEST.MERGE_CONTACT = 0.15
+    cfg.MODEL.PanSR.TEST.MERGE_EVIDENCE = 0.3
+    cfg.MODEL.PanSR.TEST.CHUNK_SIZE = 16
+    cfg.MODEL.PanSR.TEST.FILL_VOID = 0.1
     # cfg.MODEL.PanSR.TEST.EVAL_FLAG = 1
 
     # Sometimes `backbone.size_divisibility` is set to 0 for some backbone (e.g. ResNet)

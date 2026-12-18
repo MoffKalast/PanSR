@@ -21,7 +21,7 @@ import numpy as np
 from tqdm.auto import tqdm
 
 
-ANN_FILE = 'mmdet_annotations.json'
+ANN_FILE = 'panoptic_annotations.json'
 IMG_DIR = 'images'
 MASK_DIR = 'panoptic_masks'
 

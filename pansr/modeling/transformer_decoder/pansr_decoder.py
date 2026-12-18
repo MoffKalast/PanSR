@@ -422,8 +422,13 @@ class PanSRDecoder(nn.Module):
 
 
         assert len(hs) == len(out_boxes_ref)
+        outputs_mask_raw = None
         for i, (output, refpoint) in enumerate(zip(hs, out_boxes_ref)):
-            outputs_class, outputs_mask = self.forward_prediction_heads(output.transpose(0, 1), mask_features, refpoint, is_bg=is_bg, pred_mask=self.training or (i == len(hs)-1))
+            last = i == len(hs) - 1
+            if last and not self.training:
+                outputs_class, outputs_mask, outputs_mask_raw = self.forward_prediction_heads(output.transpose(0, 1), mask_features, refpoint, is_bg=is_bg, return_raw=True)
+            else:
+                outputs_class, outputs_mask = self.forward_prediction_heads(output.transpose(0, 1), mask_features, refpoint, is_bg=is_bg, pred_mask=self.training or last)
             predictions_class.append(outputs_class)
             predictions_mask.append(outputs_mask)
 
@@ -446,6 +451,9 @@ class PanSRDecoder(nn.Module):
             )
         }
 
+        if outputs_mask_raw is not None:
+            out['pred_masks_raw'] = outputs_mask_raw
+
         if self.two_stage:
             out['interm_outputs'] = interm_outputs
 
@@ -457,7 +465,7 @@ class PanSRDecoder(nn.Module):
 
         return out, mask_dict
 
-    def forward_prediction_heads(self, output, mask_features, ref_points, is_bg, pred_mask=True):
+    def forward_prediction_heads(self, output, mask_features, ref_points, is_bg, pred_mask=True, return_raw=False):
         decoder_output = self.decoder_norm(output)
         decoder_output = decoder_output.transpose(0, 1)
         outputs_class = self.class_embed(decoder_output)
@@ -470,6 +478,7 @@ class PanSRDecoder(nn.Module):
 
             # 1. Foreground (thing) mask prediction
             outputs_mask_fg = torch.einsum("bqc,bchw->bqhw", mask_embed[:,~is_bg], mask_features)
+            outputs_mask_fg_raw = outputs_mask_fg
 
             # Contribution (2): Object-centric mask prediction — limit FG masks to predicted boxes.
             if self.object_centric_mask:
@@ -483,6 +492,11 @@ class PanSRDecoder(nn.Module):
 
             outputs_mask[:,~is_bg] = outputs_mask_fg
             outputs_mask[:,is_bg] = outputs_mask_bg
+
+            if return_raw:
+                outputs_mask_raw = outputs_mask.clone()
+                outputs_mask_raw[:,~is_bg] = outputs_mask_fg_raw
+                return outputs_class, outputs_mask, outputs_mask_raw
 
         return outputs_class, outputs_mask
 

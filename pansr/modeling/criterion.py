@@ -200,7 +200,7 @@ class SetCriterion(nn.Module):
         target_classes[idx] = target_classes_o
 
         # Per-object cls weights
-        target_cls_weights_o = torch.cat([t["cls_weights"][J] for t, (_, J) in zip(targets, indices)])
+        target_cls_weights_o = torch.cat([t["cls_weights"][J] for t, (_, J) in zip(targets, indices)]).to(src_logits.dtype)
         target_cls_weights = torch.full(src_logits.shape[:2], 1., dtype=src_logits.dtype, device=src_logits.device)
         target_cls_weights[idx] = target_cls_weights_o
 

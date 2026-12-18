@@ -70,7 +70,7 @@ python -c "import torch, detectron2, MultiScaleDeformableAttention, pansr; print
 >   `TORCH_CUDA_ARCH_LIST` (e.g. `8.6`), then re-run.
 > - If `torch.cuda.is_available()` is `False` despite GPUs being present, set `CUDA_VISIBLE_DEVICES`.
 
-Point the code at your LaRS dataset (used for training, evaluation, and inference metadata):
+Point the code at your LaRS dataset (only needed for training and evaluation, inference reads the classes from the class config):
 
 ```bash
 export LARS_ROOT=/path/to/LaRS
@@ -110,8 +110,8 @@ python predict.py \
 ## Using PanSR in code
 
 Inference uses detectron2's `DefaultPredictor`, which handles preprocessing (resize +
-normalization) and takes a single **BGR** `uint8` image. Building the model requires the LaRS
-metadata, so make sure `LARS_ROOT` is set (see [Installation](#installation)).
+normalization) and takes a single **BGR** `uint8` image. Class names and the mapping back to LaRS
+ids come from the class config (see [Classes](#classes)), so no dataset is needed.
 
 ### Load the model
 
@@ -152,7 +152,6 @@ predictor = DefaultPredictor(cfg)
 
 ```python
 import torch
-from detectron2.data import MetadataCatalog
 from detectron2.data.detection_utils import read_image
 
 img = read_image("assets/sample.jpg", format="BGR")   # HxWx3 uint8, BGR
@@ -164,14 +163,48 @@ panoptic_seg, segments_info = predictions["panoptic_seg"]
 
 # Optional: draw a colored overlay
 from detectron2.utils.visualizer import Visualizer
-metadata = MetadataCatalog.get(cfg.DATASETS.TEST[0])
-vis = Visualizer(img[:, :, ::-1], metadata)
+vis = Visualizer(img[:, :, ::-1], predictor.model.metadata)
 overlay = vis.draw_panoptic_seg(panoptic_seg.to("cpu"), segments_info)
 overlay.save("out_vis.jpg")
 ```
 
 See [`predict.py`](predict.py) for a complete script (including encoding the result as a
 LaRS-format panoptic PNG) and the CLI usage shown under [Inference](#inference).
+
+## Classes
+
+The model's classes are defined by a class config, set with `MODEL.PanSR.CLASS_CONFIG` (default
+[`configs/classes/lars_v1.yaml`](configs/classes/lars_v1.yaml), the LaRS v1 classes the released
+models were trained with). Each entry is a model class and the LaRS categories (by name) it covers;
+the order defines the model's class indices, and predictions are written back as the first listed
+LaRS category. Categories listed under `void` are treated as unlabelled. Every category in the
+dataset JSON must be either mapped or void.
+
+```yaml
+classes:
+  - name: Boat/ship
+    lars: [Boat/ship]
+  - name: Water
+    lars: [Water]
+void: [Float]
+```
+
+`MODEL.SEM_SEG_HEAD.NUM_CLASSES` must equal the number of classes + 1.
+
+## Inference post-processing
+
+Thing queries are de-duplicated and fragments merged before the panoptic map is built:
+
+| Option (`MODEL.PanSR.TEST.*` / autolabel flag) | Default | Effect |
+|---|---|---|
+| `BOX_NMS_THRESHOLD` / `--box-nms` | 0.75 | Box IoU NMS among thing queries (stuff queries no longer take part). |
+| `MASK_NMS_THRESHOLD` / `--mask-nms` | 0.8 | Drop a thing query when this fraction of its mask is covered by a higher-scoring thing query. 1 disables. |
+| `MERGE_CONTACT` / `--merge-contact` | 0.15 | Fraction of a fragment's border that must touch the larger instance. |
+| `MERGE_EVIDENCE` / `--merge-evidence` | 0.3 | Mean *unclipped* mask probability of the larger instance over the fragment needed to merge. 1 disables. |
+| `FILL_VOID` / `--fill-void` | 0.1 | Pixels that would be void go to their best query when its score × mask probability is at least this. Negative disables. |
+
+`--box-nms 0.75 --mask-nms 1 --merge-evidence 1 --fill-void -1` reproduces the previous behaviour, apart from stuff
+queries no longer suppressing things.
 
 ## Training
 
@@ -191,6 +224,19 @@ python train_net.py --num-gpus 4 --config-file configs/lars/panoptic/pansr_Swin_
 ```
 
 The Swin-L ImageNet-22k backbone weights (`swin_large_patch4_window12_384_22k.pkl`) are recommended for from-scratch training.
+
+Every split under `LARS_ROOT` that has a `panoptic_annotations.json` (or the older
+`mmdet_annotations.json`) is registered as `lars_<split>_panoptic`; to train on several splits list
+them all, e.g. `DATASETS.TRAIN '("lars_train_panoptic", "lars_atlantis_panoptic")'`.
+
+### Stopping and resuming
+
+Training resumes automatically: rerunning the same command continues from the last checkpoint in
+`OUTPUT_DIR` (pass `--no-resume` to start over from `MODEL.WEIGHTS`). Press Ctrl+C (or send SIGTERM)
+once to save a checkpoint after the current iteration and exit; press it again to abort without
+saving. A checkpoint is written every `SOLVER.CHECKPOINT_PERIOD` iterations and only the last
+`SOLVER.CHECKPOINTS_TO_KEEP` (default 2) are kept, plus `model_best.pth` (best `SOLVER.BEST_METRIC`,
+default `panoptic_seg/PQ`, recorded in `model_best.json`) and `model_final.pth`.
 
 > [!NOTE]
 > Copy-paste augmentation is disabled in these examples. To enable it follow the instructions below.

@@ -7,49 +7,24 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torchvision.ops import nms
 from tqdm import tqdm
 
-from detectron2.data import MetadataCatalog
 from detectron2.data.detection_utils import read_image
 from detectron2.structures import ImageList
 
+from pansr.postprocess import panoptic_postprocess
+
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 
-MODEL_CLASSES = ["Boat/ship", "Row boat", "Paddle board", "Buoy", "Swimmer", "Animal", "Float", "Other", "Static obstacle", "Water", "Sky"]
-MODEL_THING_IDS = [1, 2, 3, 4, 5, 6, 7, 8]
-MODEL_TO_SEMANTIC = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 1, 11: 2}
-IGNORE = 255
 FFN_TOKEN_CHUNK = 32768
-
-
-def register_lars_metadata(names):
-	colors = [(0, 0, 0)] * len(MODEL_CLASSES)
-
-	for name in names:
-		meta = MetadataCatalog.get(name)
-
-		if "thing_dataset_id_to_contiguous_id" in meta.as_dict():
-			continue
-
-		meta.set(thing_dataset_id_to_contiguous_id={i: i for i in MODEL_THING_IDS}, stuff_dataset_id_to_contiguous_id={i: i for i in range(1, 13)}, thing_classes=MODEL_CLASSES, thing_colors=colors, stuff_classes=MODEL_CLASSES, stuff_colors=colors)
+IGNORE = 255
 
 
 def chunked_ffn(self, src):
 	return torch.cat([self.norm2(s + self.linear2(self.activation(self.linear1(s)))) for s in src.split(FFN_TOKEN_CHUNK, dim=1)], dim=1)
 
 
-def upsample(masks, padded_size, h, w):
-	return F.interpolate(masks[None], size=padded_size, mode="bilinear", align_corners=False)[0, :, :h, :w].sigmoid()
-
-
-def update_best(best_val, best_idx, prob, offset):
-	val, idx = prob.max(0)
-	better = val > best_val
-	return torch.where(better, val, best_val), torch.where(better, idx + offset, best_idx)
-
-
-def predict(model, img, object_threshold, overlap_threshold, chunk_size):
+def run_postprocess(model, img, args):
 	x = torch.as_tensor(np.ascontiguousarray(img.transpose(2, 0, 1)), device=model.device).float()
 	h, w = x.shape[-2:]
 	images = ImageList.from_tensors([(x - model.pixel_mean) / model.pixel_std], model.size_divisibility)
@@ -59,55 +34,28 @@ def predict(model, img, object_threshold, overlap_threshold, chunk_size):
 		outputs, _ = model.sem_seg_head(model.backbone(images.tensor))
 
 	masks = outputs["pred_masks"][0].float()
+	raw = outputs.get("pred_masks_raw", outputs["pred_masks"])[0].float()
 	boxes = model.box_postprocess(outputs["pred_boxes"][0].float(), *padded_size)
-	probs = outputs["pred_logits"][0].float().sigmoid()
+	logits = outputs["pred_logits"][0].float()
 	del outputs
 
-	if model.transform_eval:
-		probs = F.softmax(probs / model.pano_temp, dim=-1)
+	def resize(m):
+		return F.interpolate(m[None].float(), size=padded_size, mode="bilinear", align_corners=False)[0, :, :h, :w]
 
-	scores, labels = probs.max(-1)
-	thing_ids = torch.tensor(list(model.metadata.thing_dataset_id_to_contiguous_id.values()), device=labels.device)
-	isthing = torch.isin(labels, thing_ids)
-	nms_keep = torch.zeros_like(isthing)
-	nms_keep[nms(boxes, scores, 0.75)] = True
-	keep = labels.ne(model.sem_seg_head.num_classes) & (scores > object_threshold) & (nms_keep | ~isthing)
-	scores, labels, isthing, masks = scores[keep], labels[keep], isthing[keep], masks[keep]
+	return panoptic_postprocess(logits, masks, boxes, model.thing_ids, resize, raw_logits=raw, transform_eval=model.transform_eval, temperature=model.pano_temp, object_threshold=args.object_threshold, overlap_threshold=args.overlap_threshold, box_nms=args.box_nms, mask_nms=args.mask_nms, merge_contact=args.merge_contact, merge_evidence=args.merge_evidence, chunk_size=args.chunk_size, fill_void=args.fill_void if args.fill_void >= 0 else None)
 
-	semantic = torch.full((h, w), IGNORE, dtype=torch.uint8, device=masks.device)
-	confidence = torch.zeros((h, w), device=masks.device)
 
-	if len(masks) == 0:
-		return semantic, confidence
+def predict(model, img, args):
+	result = run_postprocess(model, img, args)
+	index = result["index"]
+	semantic = torch.full(index.shape, IGNORE, dtype=torch.uint8, device=index.device)
+	confidence = torch.zeros(index.shape, device=index.device)
+	semantic_map = model.metadata.semantic_map
 
-	bg_val = torch.full((h, w), float("-inf"), device=masks.device)
-	fg_val = bg_val.clone()
-	bg_idx = torch.zeros((h, w), dtype=torch.int64, device=masks.device)
-	fg_idx = bg_idx.clone()
-
-	for start in range(0, len(masks), chunk_size):
-		prob = scores[start:start + chunk_size, None, None] * upsample(masks[start:start + chunk_size], padded_size, h, w)
-		thing = isthing[start:start + chunk_size, None, None]
-		bg_val, bg_idx = update_best(bg_val, bg_idx, prob * ~thing, start)
-		fg_val, fg_idx = update_best(fg_val, fg_idx, prob * thing, start)
-
-	foreground = fg_val > 0.5
-	segment_ids = torch.where(foreground, fg_idx, bg_idx)
-	best = torch.where(foreground, fg_val, bg_val)
-	del bg_val, fg_val, bg_idx, fg_idx, foreground
-
-	for start in range(0, len(masks), chunk_size):
-		binary = upsample(masks[start:start + chunk_size], padded_size, h, w) >= 0.5
-
-		for k in range(len(binary)):
-			assigned = segment_ids == start + k
-			mask = assigned & binary[k]
-
-			if not mask.any() or assigned.sum() < overlap_threshold * binary[k].sum():
-				continue
-
-			semantic[mask] = MODEL_TO_SEMANTIC.get(labels[start + k].item(), IGNORE)
-			confidence[mask] = best[mask]
+	for k in result["segments"]:
+		mask = index == k
+		semantic[mask] = semantic_map.get(result["labels"][k].item(), IGNORE)
+		confidence[mask] = result["best"][mask]
 
 	return semantic, confidence
 
@@ -124,7 +72,7 @@ def label_image(model, img, args):
 
 		try:
 			with torch.inference_mode():
-				semantic, confidence = predict(model, resized, args.object_threshold, args.overlap_threshold, args.chunk_size)
+				semantic, confidence = predict(model, resized, args)
 			break
 		except torch.cuda.OutOfMemoryError:
 			scale *= 0.75
@@ -154,10 +102,15 @@ def main():
 	parser.add_argument("root", help="Directory searched recursively for images, e.g. /storage/datasets/marine/distill.")
 	parser.add_argument("--masks", default=None, help="Output tree for semantic masks. Default: <root>_semantic_masks next to root.")
 	parser.add_argument("--confidence", default=None, help="Output tree for confidence maps (0-255). Default: <root>_confidence next to root.")
-	parser.add_argument("--model", default="/home/vid/wasrt/pansr-lars-swinl")
+	parser.add_argument("--model", default="/home/vid/pansr-lars-swinl")
 	parser.add_argument("--object-threshold", type=float, default=0.0)
 	parser.add_argument("--overlap-threshold", type=float, default=0.0)
 	parser.add_argument("--chunk-size", type=int, default=8)
+	parser.add_argument("--box-nms", type=float, default=0.75, help="Box IoU NMS among thing queries, 1 disables.")
+	parser.add_argument("--mask-nms", type=float, default=0.8, help="Suppress a thing query when this fraction of its mask is covered by a higher-scoring one, 1 disables.")
+	parser.add_argument("--merge-contact", type=float, default=0.15, help="Fraction of a fragment's border that must touch the larger instance it merges into.")
+	parser.add_argument("--merge-evidence", type=float, default=0.3, help="Mean unclipped mask probability of the larger instance over the fragment needed to merge, 1 disables merging.")
+	parser.add_argument("--fill-void", type=float, default=0.1, help="Give pixels that would be void to their best query (the per-pixel winner, or the best kept stuff query) where its score x mask probability is at least this. Negative disables.")
 	parser.add_argument("--max-side", type=int, default=1920, help="Images with a longer side are downscaled before inference; labels are scaled back to the original size.")
 	parser.add_argument("--min-side", type=int, default=480, help="Give up on an image when out-of-memory retries would shrink its longer side below this.")
 	parser.add_argument("--shard", type=int, default=0)
@@ -171,8 +124,6 @@ def main():
 
 	paths = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS)[args.shard::args.num_shards]
 	print("shard %d/%d: %d images, writing to %s and %s" % (args.shard, args.num_shards, len(paths), mask_root, conf_root), flush=True)
-
-	register_lars_metadata(["lars_train_panoptic", "lars_val_panoptic"])
 
 	from pansr.hub import PanSRHF
 	from pansr.modeling.pixel_decoder.pansr_encoder import MSDeformAttnTransformerEncoderLayer

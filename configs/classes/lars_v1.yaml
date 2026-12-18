@@ -1,0 +1,25 @@
+classes:
+  - name: Boat/ship
+    lars: [Boat/ship]
+  - name: Row boats
+    lars: [Row boats]
+  - name: Paddle board
+    lars: [Paddle board]
+  - name: Buoy
+    lars: [Buoy]
+  - name: Swimmer
+    lars: [Swimmer]
+  - name: Animal
+    lars: [Animal]
+  - name: Float
+    lars: [Float]
+  - name: Other
+    lars: [Other]
+  - name: Static Obstacle
+    lars: [Static Obstacle]
+  - name: Water
+    lars: [Water]
+  - name: Sky
+    lars: [Sky]
+
+void: []

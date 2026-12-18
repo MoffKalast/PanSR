@@ -17,7 +17,6 @@ from torch import nn
 from torch.nn import functional as F
 
 from detectron2.config import configurable
-from detectron2.data import MetadataCatalog
 from detectron2.modeling import META_ARCH_REGISTRY, build_backbone, build_sem_seg_head
 from detectron2.modeling.backbone import Backbone
 from detectron2.modeling.postprocessing import sem_seg_postprocess
@@ -27,7 +26,8 @@ from detectron2.utils.memory import retry_if_cuda_oom
 from .modeling.disjoint_criterion import DisjointSetCriterion
 from .modeling.matching import HungarianMatcher
 from .utils import box_ops
-from torchvision.ops import nms
+from .classes import load_class_config, build_metadata
+from .postprocess import panoptic_postprocess, query_scores, suppress_duplicates
 
 
 @META_ARCH_REGISTRY.register()
@@ -61,6 +61,13 @@ class PanSR(nn.Module):
         focus_on_box: bool = False,
         transform_eval: bool = False,
         semantic_ce_loss: bool = False,
+        thing_ids=(),
+        box_nms: float = 0.75,
+        mask_nms: float = 0.8,
+        merge_contact: float = 0.15,
+        merge_evidence: float = 0.3,
+        chunk_size: int = 16,
+        fill_void: float = 0.1,
     ):
         """
         Args:
@@ -119,8 +126,23 @@ class PanSR(nn.Module):
         if not self.semantic_on:
             assert self.sem_seg_postprocess_before_inference
 
+        self.register_buffer("thing_ids", torch.tensor(list(thing_ids), dtype=torch.int64), False)
+        self.box_nms = box_nms
+        self.mask_nms = mask_nms
+        self.merge_contact = merge_contact
+        self.merge_evidence = merge_evidence
+        self.chunk_size = chunk_size
+        self.fill_void = fill_void if fill_void >= 0 else None
+
     @classmethod
     def from_config(cls, cfg):
+        classes = load_class_config(cfg.MODEL.PanSR.CLASS_CONFIG)
+        if cfg.MODEL.SEM_SEG_HEAD.NUM_CLASSES != classes.num_classes:
+            raise ValueError(
+                f"MODEL.SEM_SEG_HEAD.NUM_CLASSES is {cfg.MODEL.SEM_SEG_HEAD.NUM_CLASSES}, but class config "
+                f"{cfg.MODEL.PanSR.CLASS_CONFIG} defines {len(classes.names)} classes (+1 void slot = {classes.num_classes})"
+            )
+
         backbone = build_backbone(cfg)
         sem_seg_head = build_sem_seg_head(cfg, backbone.output_shape())
 
@@ -213,7 +235,14 @@ class PanSR(nn.Module):
             "num_queries": cfg.MODEL.PanSR.NUM_OBJECT_QUERIES + cfg.MODEL.PanSR.NUM_BG_QUERIES,
             "object_mask_threshold": cfg.MODEL.PanSR.TEST.OBJECT_MASK_THRESHOLD,
             "overlap_threshold": cfg.MODEL.PanSR.TEST.OVERLAP_THRESHOLD,
-            "metadata": MetadataCatalog.get(cfg.DATASETS.TRAIN[0]),
+            "metadata": build_metadata(classes),
+            "thing_ids": classes.thing_ids,
+            "box_nms": cfg.MODEL.PanSR.TEST.BOX_NMS_THRESHOLD,
+            "mask_nms": cfg.MODEL.PanSR.TEST.MASK_NMS_THRESHOLD,
+            "merge_contact": cfg.MODEL.PanSR.TEST.MERGE_CONTACT,
+            "merge_evidence": cfg.MODEL.PanSR.TEST.MERGE_EVIDENCE,
+            "chunk_size": cfg.MODEL.PanSR.TEST.CHUNK_SIZE,
+            "fill_void": cfg.MODEL.PanSR.TEST.FILL_VOID,
             "size_divisibility": cfg.MODEL.PanSR.SIZE_DIVISIBILITY,
             "sem_seg_postprocess_before_inference": (
                 cfg.MODEL.PanSR.TEST.SEM_SEG_POSTPROCESSING_BEFORE_INFERENCE
@@ -304,60 +333,47 @@ class PanSR(nn.Module):
             outputs, _ = self.sem_seg_head(features)
             mask_cls_results = outputs["pred_logits"]
             mask_pred_results = outputs["pred_masks"]
+            mask_raw_results = outputs.get("pred_masks_raw", mask_pred_results)
             mask_box_results = outputs["pred_boxes"]
             ocp_outputs = outputs["ocp_aux"]
-
-            # upsample masks
-            mask_pred_results = F.interpolate(
-                mask_pred_results,
-                size=(images.tensor.shape[-2], images.tensor.shape[-1]),
-                mode="bilinear",
-                align_corners=False,
-            )
+            padded_size = images.tensor.shape[-2:]
 
             del outputs
 
             processed_results = []
-            for mask_cls_result, mask_pred_result, mask_box_result, input_per_image, image_size in zip(
-                mask_cls_results, mask_pred_results, mask_box_results, batched_inputs, images.image_sizes
+            for mask_cls_result, mask_pred_result, mask_raw_result, mask_box_result, input_per_image, image_size in zip(
+                mask_cls_results, mask_pred_results, mask_raw_results, mask_box_results, batched_inputs, images.image_sizes
             ):  # image_size is augmented size, not divisible to 32
                 height = input_per_image.get("height", image_size[0])  # real size
                 width = input_per_image.get("width", image_size[1])
                 processed_results.append({})
-                new_size = mask_pred_result.shape[-2:]  # padded size (divisible to 32)
 
+                box_height = padded_size[0] / image_size[0] * height
+                box_width = padded_size[1] / image_size[1] * width
+                mask_box_result = self.box_postprocess(mask_box_result.float(), box_height, box_width)
 
-                if self.sem_seg_postprocess_before_inference:
-                    mask_pred_result = retry_if_cuda_oom(sem_seg_postprocess)(
-                        mask_pred_result, image_size, height, width
-                    )
-                    mask_cls_result = mask_cls_result.to(mask_pred_result)
-                    # mask_box_result = mask_box_result.to(mask_pred_result)
-                    # mask_box_result = self.box_postprocess(mask_box_result, height, width)
+                if self.semantic_on or self.instance_on:
+                    full_masks = F.interpolate(mask_pred_result[None], size=padded_size, mode="bilinear", align_corners=False)[0]
+                    if self.sem_seg_postprocess_before_inference:
+                        full_masks = retry_if_cuda_oom(sem_seg_postprocess)(full_masks, image_size, height, width)
+                    full_cls = mask_cls_result.to(full_masks)
 
-                # semantic segmentation inference
-                if self.semantic_on:
-                    r = retry_if_cuda_oom(self.semantic_inference)(mask_cls_result, mask_pred_result)
-                    if not self.sem_seg_postprocess_before_inference:
-                        r = retry_if_cuda_oom(sem_seg_postprocess)(r, image_size, height, width)
-                    processed_results[-1]["sem_seg"] = r
+                    if self.semantic_on:
+                        r = retry_if_cuda_oom(self.semantic_inference)(full_cls, full_masks)
+                        if not self.sem_seg_postprocess_before_inference:
+                            r = retry_if_cuda_oom(sem_seg_postprocess)(r, image_size, height, width)
+                        processed_results[-1]["sem_seg"] = r
 
-                if self.panoptic_on or self.instance_on:
-                    mask_box_result = mask_box_result.to(mask_pred_result)
-                    height = new_size[0]/image_size[0]*height
-                    width = new_size[1]/image_size[1]*width
-                    mask_box_result = self.box_postprocess(mask_box_result, height, width)
+                    if self.instance_on:
+                        instance_r = retry_if_cuda_oom(self.instance_inference)(full_cls, full_masks, mask_box_result.to(full_masks))
+                        processed_results[-1]["instances"] = instance_r
 
-                # panoptic segmentation inference
+                    del full_masks
+
                 if self.panoptic_on:
-                    panoptic_r = retry_if_cuda_oom(self.panoptic_inference)(mask_cls_result, mask_pred_result, mask_box_result)
+                    resize = self.mask_resizer(padded_size, image_size, height, width)
+                    panoptic_r = self.panoptic_inference(mask_cls_result, mask_pred_result, mask_raw_result, mask_box_result, resize)
                     processed_results[-1]["panoptic_seg"] = panoptic_r
-
-                # instance segmentation inference
-
-                if self.instance_on:
-                    instance_r = retry_if_cuda_oom(self.instance_inference)(mask_cls_result, mask_pred_result, mask_box_result)
-                    processed_results[-1]["instances"] = instance_r
 
                 processed_results[-1]["ocp_aux"] = ocp_outputs
 
@@ -439,104 +455,60 @@ class PanSR(nn.Module):
             semseg = torch.einsum("qc,qhw->chw", mask_cls, mask_pred)
             return semseg
 
-    def panoptic_inference(self, mask_cls, mask_pred, box_pred):
-        # As we use focal loss in training, evaluate with sigmoid. As sigmoid is mainly for detection and not sharp
-        # enough for semantic and panoptic segmentation, we additionally use use softmax with a temperature to
-        # make the score sharper.
+    @staticmethod
+    def mask_resizer(padded_size, image_size, height, width):
+        def resize(masks):
+            masks = F.interpolate(masks[None].float(), size=padded_size, mode="bilinear", align_corners=False)[0]
+            return sem_seg_postprocess(masks, image_size, height, width)
+        return resize
 
+    def panoptic_inference(self, mask_cls, mask_pred, mask_raw, box_pred, resize):
+        result = panoptic_postprocess(
+            mask_cls, mask_pred, box_pred, self.thing_ids, resize,
+            raw_logits=mask_raw,
+            transform_eval=self.transform_eval,
+            temperature=self.pano_temp,
+            object_threshold=self.object_mask_threshold,
+            overlap_threshold=self.overlap_threshold,
+            box_nms=self.box_nms,
+            mask_nms=self.mask_nms,
+            merge_contact=self.merge_contact,
+            merge_evidence=self.merge_evidence,
+            chunk_size=self.chunk_size,
+            fill_void=self.fill_void,
+        )
 
-        prob = 0.5
-        T = self.pano_temp
-        scores, labels = mask_cls.sigmoid().max(-1)
-        # added process
-        if self.transform_eval:
-            scores, labels = F.softmax(mask_cls.sigmoid() / T, dim=-1).max(-1)
-
-        # NMS for foreground classes
-        thing_cls = torch.tensor(list(self.metadata.thing_dataset_id_to_contiguous_id.values()), device=labels.device)
-        isthing = torch.isin(labels, thing_cls)
-        nms_mask = torch.isin(torch.arange(box_pred.shape[0], device=box_pred.device), nms(box_pred, scores, 0.75))
-        nms_mask = nms_mask | ~isthing
-
-        mask_pred = mask_pred.sigmoid()
-        keep = labels.ne(self.sem_seg_head.num_classes) & (scores > self.object_mask_threshold) & nms_mask
-        cur_scores = scores[keep]
-        cur_classes = labels[keep]
-        cur_masks = mask_pred[keep]
-        isthing = isthing[keep]
-        cur_prob_masks = cur_scores.view(-1, 1, 1) * cur_masks
-
-        h, w = cur_masks.shape[-2:]
-        panoptic_seg = torch.zeros((h, w), dtype=torch.int32, device=cur_masks.device)
+        index = result["index"]
+        panoptic_seg = torch.zeros(index.shape, dtype=torch.int32, device=index.device)
         segments_info = []
-
+        stuff_ids = {}
         current_segment_id = 0
 
-        if cur_masks.shape[0] == 0:
-            # We didn't detect any mask :(
-            return panoptic_seg, segments_info
-        else:
-            bg_prob_masks = cur_prob_masks * (~isthing)[:, None, None]
-            # BG (stuff) argmax
-            bg_mask_ids = bg_prob_masks.argmax(0)
+        for k in result["segments"]:
+            pred_class = int(result["labels"][k])
+            isthing = bool(result["isthing"][k])
+            mask = index == k
 
-            # FG (things) argmax
-            fg_prob_masks = cur_prob_masks * isthing[:, None, None]
-            fg_mask_ids = fg_prob_masks.argmax(0)
+            if not isthing and pred_class in stuff_ids:
+                panoptic_seg[mask] = stuff_ids[pred_class]
+                continue
 
-            m = fg_prob_masks.max(0)[0] > prob
+            current_segment_id += 1
+            panoptic_seg[mask] = current_segment_id
+            if not isthing:
+                stuff_ids[pred_class] = current_segment_id
 
-            # Merge (overlay fg on top of bg)
-            cur_mask_ids = ~m * bg_mask_ids + m * fg_mask_ids
-            stuff_memory_list = {}
-            for k in range(cur_classes.shape[0]):
-                pred_class = cur_classes[k].item()
-                isthing = pred_class in self.metadata.thing_dataset_id_to_contiguous_id.values()
-                mask_area = (cur_mask_ids == k).sum().item()
-                original_area = (cur_masks[k] >= prob).sum().item()
-                mask = (cur_mask_ids == k) & (cur_masks[k] >= prob)
+            segments_info.append({"id": current_segment_id, "isthing": isthing, "category_id": pred_class})
 
-                if mask_area > 0 and original_area > 0 and mask.sum().item() > 0:
-                    if mask_area / original_area < self.overlap_threshold:
-                        continue
-
-                    # merge stuff regions
-                    if not isthing:
-                        if int(pred_class) in stuff_memory_list.keys():
-                            panoptic_seg[mask] = stuff_memory_list[int(pred_class)]
-                            continue
-                        else:
-                            stuff_memory_list[int(pred_class)] = current_segment_id + 1
-
-                    current_segment_id += 1
-                    panoptic_seg[mask] = current_segment_id
-
-                    segments_info.append(
-                        {
-                            "id": current_segment_id,
-                            "isthing": bool(isthing),
-                            "category_id": int(pred_class),
-                        }
-                    )
-
-            return panoptic_seg, segments_info
+        return panoptic_seg, segments_info
 
     def instance_inference(self, mask_cls, mask_pred, box_pred):
 
-        T = self.pano_temp
-        scores, labels = mask_cls.sigmoid().max(-1)
-        # added process
-        if self.transform_eval:
-            scores, labels = F.softmax(mask_cls.sigmoid() / T, dim=-1).max(-1)
-
-        # NMS for foreground classes
-        thing_cls = torch.tensor(list(self.metadata.thing_dataset_id_to_contiguous_id.values()), device=labels.device)
-        isthing = torch.isin(labels, thing_cls)
-        nms_mask = torch.isin(torch.arange(box_pred.shape[0], device=box_pred.device), nms(box_pred, scores, 0.75))
-        nms_mask = nms_mask & isthing
+        scores, labels = query_scores(mask_cls, self.transform_eval, self.pano_temp)
+        isthing = torch.isin(labels, self.thing_ids.to(labels.device))
+        keep = suppress_duplicates(scores, box_pred, None, isthing & (scores > self.object_mask_threshold) & (labels > 0), self.box_nms, 1.0)
 
         mask_pred = mask_pred.sigmoid()
-        keep = labels.ne(self.sem_seg_head.num_classes) & (scores > self.object_mask_threshold) & nms_mask
         cur_scores = scores[keep]
         cur_classes = labels[keep]
         cur_masks = mask_pred[keep]

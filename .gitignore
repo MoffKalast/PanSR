@@ -6,11 +6,21 @@ __pycache__/
 build/
 dist/
 
-# Environments
-.venv/
-venv/
+# Virtual environments (root-level)
+.venv
+venv
+env
+ENV
+bin
+include
+lib
+lib64
+share
+pyvenv.cfg
 
-# Outputs / weights / exports
+
+# Logs and outputs
+logs/
 output/
 weights/
 hf_export/

@@ -10,10 +10,13 @@ except Exception:
     pass
 
 import copy
+import glob
 import itertools
+import json
 import logging
 import os
 import random
+import signal
 import weakref
 from typing import Any, Dict, List, Set
 
@@ -26,10 +29,12 @@ from detectron2.data import MetadataCatalog, build_detection_train_loader
 from detectron2.engine import (
     AMPTrainer,
     DefaultTrainer,
+    HookBase,
     SimpleTrainer,
     create_ddp_model,
     default_argument_parser,
     default_setup,
+    hooks,
     launch,
 )
 from detectron2.evaluation import COCOEvaluator, COCOPanopticEvaluator, DatasetEvaluators, SemSegEvaluator
@@ -38,6 +43,97 @@ from detectron2.solver.build import maybe_add_gradient_clipping
 from detectron2.utils.logger import setup_logger
 
 from pansr import COCOPanopticNewBaselineDatasetMapper, add_pansr_config
+from pansr.classes import load_class_config
+from pansr.data.datasets import register_lars, LARS_ROOT
+
+
+STOP = {"requested": False}
+
+
+def request_stop(signum, frame):
+    if torch.utils.data.get_worker_info() is not None:
+        return
+    if STOP["requested"]:
+        raise KeyboardInterrupt
+    STOP["requested"] = True
+    logging.getLogger("detectron2").warning(
+        "Stop requested: a checkpoint is saved after the current iteration (or evaluation) finishes. Signal again to abort without saving."
+    )
+
+
+class RetainingCheckpointer(hooks.PeriodicCheckpointer):
+    def before_train(self):
+        super().before_train()
+        pattern = os.path.join(self.checkpointer.save_dir, f"{self.file_prefix}_[0-9]*.pth")
+        self.recent_checkpoints = sorted(glob.glob(pattern))
+
+    def save_now(self, iteration):
+        if (iteration + 1) % self.period == 0:
+            return
+        name = f"{self.file_prefix}_{iteration:07d}"
+        self.checkpointer.save(name, iteration=iteration)
+        path = os.path.join(self.checkpointer.save_dir, name + ".pth")
+        if path not in self.recent_checkpoints:
+            self.recent_checkpoints.append(path)
+        while self.max_to_keep is not None and len(self.recent_checkpoints) > self.max_to_keep:
+            old = self.recent_checkpoints.pop(0)
+            if os.path.exists(old):
+                os.remove(old)
+
+
+class BestCheckpointer(HookBase):
+    def __init__(self, checkpointer, metric, file_prefix="model_best"):
+        self.checkpointer = checkpointer
+        self.metric = metric
+        self.file_prefix = file_prefix
+        self.best = None
+        self.seen = None
+
+    def before_train(self):
+        self.record = os.path.join(self.checkpointer.save_dir, self.file_prefix + ".json")
+        if os.path.isfile(self.record):
+            with open(self.record) as f:
+                self.best = json.load(f)["value"]
+
+    def check(self):
+        latest = self.trainer.storage.latest().get(self.metric)
+        if latest is None or latest[1] == self.seen:
+            return
+        value, iteration = latest
+        self.seen = iteration
+        if self.best is not None and value <= self.best:
+            return
+        self.best = value
+        self.checkpointer.save(self.file_prefix, iteration=iteration)
+        if comm.is_main_process():
+            with open(self.record, "w") as f:
+                json.dump({"metric": self.metric, "value": value, "iteration": iteration}, f)
+        logging.getLogger("detectron2").info(f"New best {self.metric} = {value:.3f} at iteration {iteration}, saved {self.file_prefix}.pth")
+
+    def after_step(self):
+        self.check()
+
+    def after_train(self):
+        self.check()
+
+
+class StopOnSignal(HookBase):
+    def after_step(self):
+        requested = STOP["requested"]
+        if comm.get_world_size() > 1:
+            flag = torch.tensor([float(requested)], device=torch.device("cuda", torch.cuda.current_device()))
+            torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+            requested = flag.item() > 0
+        if not requested:
+            return
+        for h in self.trainer._hooks:
+            if isinstance(h, RetainingCheckpointer):
+                h.save_now(self.trainer.iter)
+        comm.synchronize()
+        logging.getLogger("detectron2").info(
+            f"Stopped after iteration {self.trainer.iter}; rerun the same command to resume."
+        )
+        raise SystemExit(0)
 
 
 class Trainer(DefaultTrainer):
@@ -67,6 +163,18 @@ class Trainer(DefaultTrainer):
         self.max_iter = cfg.SOLVER.MAX_ITER
         self.cfg = cfg
         self.register_hooks(self.build_hooks())
+
+    def build_hooks(self):
+        ret = super().build_hooks()
+        cfg = self.cfg
+        for i, h in enumerate(ret):
+            if isinstance(h, hooks.PeriodicCheckpointer):
+                ret[i] = RetainingCheckpointer(self.checkpointer, cfg.SOLVER.CHECKPOINT_PERIOD, max_to_keep=cfg.SOLVER.CHECKPOINTS_TO_KEEP)
+        eval_index = next((i for i, h in enumerate(ret) if isinstance(h, hooks.EvalHook)), None)
+        if eval_index is not None and cfg.SOLVER.BEST_METRIC:
+            ret.insert(eval_index + 1, BestCheckpointer(self.checkpointer, cfg.SOLVER.BEST_METRIC))
+        ret.append(StopOnSignal())
+        return ret
 
     @classmethod
     def build_evaluator(cls, cfg, dataset_name, output_folder=None):
@@ -182,6 +290,11 @@ def setup(args):
     cfg.freeze()
     default_setup(cfg, args)
     setup_logger(output=cfg.OUTPUT_DIR, distributed_rank=comm.get_rank(), name="pansr")
+
+    registered = register_lars(load_class_config(cfg.MODEL.PanSR.CLASS_CONFIG))
+    missing = [d for d in cfg.DATASETS.TRAIN + cfg.DATASETS.TEST if d not in registered]
+    if missing:
+        raise RuntimeError(f"Datasets {missing} not found under LARS_ROOT={LARS_ROOT} (found {registered})")
     return cfg
 
 
@@ -194,15 +307,21 @@ def main(args):
         )
         return Trainer.test(cfg, model)
 
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+
     trainer = Trainer(cfg)
-    trainer.resume_or_load(resume=args.resume)
+    trainer.resume_or_load(resume=not args.no_resume)
     return trainer.train()
 
 
 if __name__ == "__main__":
     parser = default_argument_parser()
     parser.add_argument('--eval_only', action='store_true')
+    parser.add_argument('--no-resume', action='store_true', help="Start from MODEL.WEIGHTS even if OUTPUT_DIR has a checkpoint")
     args = parser.parse_args()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     port = random.randint(1000, 20000)
     args.dist_url = 'tcp://127.0.0.1:' + str(port)
     print("Command Line Args:", args)

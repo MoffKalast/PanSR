@@ -61,7 +61,7 @@ def proposal_aware_matching(indices, outputs, targets, iou_matrices, min_iou=0.2
 
         # Step 2: Recover false positives that strongly overlap a GT object.
         n_preds = outputs['pred_boxes'][bi].shape[0]
-        fp_idx = torch.tensor(np.nonzero(np.logical_not(np.in1d(np.arange(n_preds), idx_pred)))[0])
+        fp_idx = torch.tensor(np.nonzero(np.logical_not(np.isin(np.arange(n_preds), idx_pred)))[0])
         fp_iou, fp_tgt_idx = iou_matrix[fp_idx, :].max(dim=1)
         valid_fps = fp_iou > min_fp_iou
 
