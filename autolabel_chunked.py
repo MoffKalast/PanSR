@@ -65,7 +65,8 @@ def predict(model, img, args):
 def main():
 	parser = argparse.ArgumentParser()
 	parser.add_argument("dataset")
-	parser.add_argument("--model", default="/home/vid/pansr-lars-swinl")
+	parser.add_argument("--model", default="/home/vid/pansr-lars-swinl", help="Hugging Face model folder or repo id, or a detectron2 checkpoint (.pth).")
+	parser.add_argument("--config", default=None, help="Config for a .pth checkpoint. Default: config.yaml next to the checkpoint.")
 	parser.add_argument("--object-threshold", type=float, default=0.0)
 	parser.add_argument("--overlap-threshold", type=float, default=0.0)
 	parser.add_argument("--chunk-size", type=int, default=8)
@@ -77,12 +78,12 @@ def main():
 	parser.add_argument("--overwrite", action="store_true")
 	args = parser.parse_args()
 
-	from pansr.hub import PanSRHF
+	from pansr.hub import load_pansr
 	from pansr.modeling.pixel_decoder.pansr_encoder import MSDeformAttnTransformerEncoderLayer
 
 	MSDeformAttnTransformerEncoderLayer.forward_ffn = chunked_ffn
 
-	hf = PanSRHF.from_pretrained(args.model)
+	hf = load_pansr(args.model, args.config)
 	model = hf.model.to(hf.cfg.MODEL.DEVICE).eval()
 
 	images_dir = Path(args.dataset) / "images"

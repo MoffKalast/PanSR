@@ -1,0 +1,20 @@
+_BASE_: pansr_Swin_L_lars2.yaml
+OUTPUT_DIR: output/runs/pansr_Swin_B_lars2
+
+MODEL:
+  SWIN:
+    EMBED_DIM: 128
+    DEPTHS: [ 2, 2, 18, 2 ]
+    NUM_HEADS: [ 4, 8, 16, 32 ]
+    WINDOW_SIZE: 12
+    PRETRAIN_IMG_SIZE: 384
+  WEIGHTS: "swin_base_patch4_window12_384_22k.pkl"
+
+SOLVER:
+  IMS_PER_BATCH: 8
+  BASE_LR: 0.0001
+  MAX_ITER: 90000
+  STEPS: (81000, 85500)
+
+TEST:
+  EVAL_PERIOD: 5000

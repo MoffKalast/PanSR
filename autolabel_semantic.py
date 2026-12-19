@@ -102,7 +102,8 @@ def main():
 	parser.add_argument("root", help="Directory searched recursively for images, e.g. /storage/datasets/marine/distill.")
 	parser.add_argument("--masks", default=None, help="Output tree for semantic masks. Default: <root>_semantic_masks next to root.")
 	parser.add_argument("--confidence", default=None, help="Output tree for confidence maps (0-255). Default: <root>_confidence next to root.")
-	parser.add_argument("--model", default="/home/vid/pansr-lars-swinl")
+	parser.add_argument("--model", default="/home/vid/pansr-lars-swinl", help="Hugging Face model folder or repo id, or a detectron2 checkpoint (.pth).")
+	parser.add_argument("--config", default=None, help="Config for a .pth checkpoint. Default: config.yaml next to the checkpoint.")
 	parser.add_argument("--object-threshold", type=float, default=0.0)
 	parser.add_argument("--overlap-threshold", type=float, default=0.0)
 	parser.add_argument("--chunk-size", type=int, default=8)
@@ -125,12 +126,12 @@ def main():
 	paths = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS)[args.shard::args.num_shards]
 	print("shard %d/%d: %d images, writing to %s and %s" % (args.shard, args.num_shards, len(paths), mask_root, conf_root), flush=True)
 
-	from pansr.hub import PanSRHF
+	from pansr.hub import load_pansr
 	from pansr.modeling.pixel_decoder.pansr_encoder import MSDeformAttnTransformerEncoderLayer
 
 	MSDeformAttnTransformerEncoderLayer.forward_ffn = chunked_ffn
 
-	hf = PanSRHF.from_pretrained(args.model)
+	hf = load_pansr(args.model, args.config)
 	model = hf.model.to(hf.cfg.MODEL.DEVICE).eval()
 
 	for path in tqdm(paths, mininterval=60):

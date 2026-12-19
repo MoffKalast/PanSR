@@ -11,9 +11,12 @@ model weights are stored as ``model.safetensors`` (handled by the mixin). Rebuil
 requires the PanSR package to be importable (which registers the architecture and the LaRS
 metadata used at inference time).
 """
+from pathlib import Path
+
 import torch
 from torch import nn
 
+from detectron2.checkpoint import DetectionCheckpointer
 from detectron2.config import CfgNode, get_cfg
 from detectron2.modeling import build_model
 from detectron2.projects.deeplab import add_deeplab_config
@@ -53,3 +56,21 @@ class PanSRHF(nn.Module, PyTorchModelHubMixin):
     def from_detectron2_cfg(cls, cfg: CfgNode) -> "PanSRHF":
         """Construct a wrapper from a detectron2 cfg (e.g. when exporting a local checkpoint)."""
         return cls(cfg_yaml=cfg.dump())
+
+
+def load_pansr(model, config=None):
+    path = Path(model)
+    if not path.is_file():
+        return PanSRHF.from_pretrained(str(model))
+
+    config = Path(config) if config else path.with_name("config.yaml")
+    if not config.is_file():
+        raise FileNotFoundError(f"{path} is a detectron2 checkpoint and needs its config: pass --config, or keep the run's config.yaml next to it (looked for {config})")
+
+    cfg = get_cfg()
+    add_deeplab_config(cfg)
+    add_pansr_config(cfg)
+    cfg.merge_from_file(str(config))
+    hf = PanSRHF.from_detectron2_cfg(cfg)
+    DetectionCheckpointer(hf.model).load(str(path))
+    return hf
