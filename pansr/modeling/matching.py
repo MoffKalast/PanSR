@@ -73,6 +73,10 @@ def proposal_aware_matching(indices, outputs, targets, iou_matrices, min_iou=0.2
     return new_indices
 
 
+def select_targets(target, keep):
+    return {k: v if k == "valid" else v[keep] for k, v in target.items()}
+
+
 def batch_dice_loss(inputs: torch.Tensor, targets: torch.Tensor):
     """
     Compute the DICE loss, similar to generalized IOU for masks
@@ -214,6 +218,12 @@ class HungarianMatcher(nn.Module):
                     point_coords.repeat(out_mask.shape[0], 1, 1),
                     align_corners=False,
                 ).squeeze(1)
+
+                if "valid" in targets[b]:
+                    valid = point_sample(targets[b]["valid"][None, None].to(out_mask), point_coords, align_corners=False)[0, 0] > 0.5
+                    if valid.any():
+                        tgt_mask = tgt_mask[:, valid]
+                        out_mask = out_mask[:, valid]
 
                 with autocast(enabled=False):
                     out_mask = out_mask.float()

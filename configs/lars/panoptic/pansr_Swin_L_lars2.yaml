@@ -1,0 +1,12 @@
+_BASE_: pansr_Swin_L.yaml
+OUTPUT_DIR: output/runs/pansr_Swin_L_lars2
+
+DATASETS:
+  TRAIN: ("lars_train_panoptic", "lars_atlantis_panoptic")
+  TEST: ("lars_val_panoptic",)
+
+MODEL:
+  SEM_SEG_HEAD:
+    NUM_CLASSES: 11
+  PanSR:
+    CLASS_CONFIG: "lars_v2.yaml"

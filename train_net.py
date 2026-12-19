@@ -291,7 +291,9 @@ def setup(args):
     default_setup(cfg, args)
     setup_logger(output=cfg.OUTPUT_DIR, distributed_rank=comm.get_rank(), name="pansr")
 
-    registered = register_lars(load_class_config(cfg.MODEL.PanSR.CLASS_CONFIG))
+    eval_dir = os.path.join(cfg.OUTPUT_DIR, "eval_gt")
+    registered = register_lars(load_class_config(cfg.MODEL.PanSR.CLASS_CONFIG), eval_dir=eval_dir, eval_names=cfg.DATASETS.TEST, write=comm.is_main_process())
+    comm.synchronize()
     missing = [d for d in cfg.DATASETS.TRAIN + cfg.DATASETS.TEST if d not in registered]
     if missing:
         raise RuntimeError(f"Datasets {missing} not found under LARS_ROOT={LARS_ROOT} (found {registered})")

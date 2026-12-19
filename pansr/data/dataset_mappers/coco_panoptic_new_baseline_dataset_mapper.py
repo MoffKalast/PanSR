@@ -21,6 +21,8 @@ from ..transforms import CopyPaste
 
 __all__ = ["COCOPanopticNewBaselineDatasetMapper"]
 
+PAD_ID = 256 ** 3 - 1
+
 
 def build_transform_gen(cfg, is_train):
     """
@@ -176,9 +178,12 @@ class COCOPanopticNewBaselineDatasetMapper:
             masks = []
             isthing = []
             cls_weight = []
+            ignore = pan_seg_gt == PAD_ID
             for segment_info in segments_info:
                 class_id = segment_info["category_id"]
-                if not segment_info["iscrowd"]:
+                if segment_info.get("ignore") or segment_info["iscrowd"]:
+                    ignore |= pan_seg_gt == segment_info["id"]
+                else:
                     mask = pan_seg_gt == segment_info["id"]
 
                     # Remove objects with 0 area. This can happen due to random cropping.
@@ -209,5 +214,6 @@ class COCOPanopticNewBaselineDatasetMapper:
                 instances.gt_boxes = masks.get_bounding_boxes()
 
             dataset_dict["instances"] = instances
+            dataset_dict["ignore"] = torch.from_numpy(ignore)
 
         return dataset_dict

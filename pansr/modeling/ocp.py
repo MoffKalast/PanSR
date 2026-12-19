@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from torchvision.ops import sigmoid_focal_loss
+from .matching import select_targets
 
 class Scale(nn.Module):
     def __init__(self, init_value=1.0):
@@ -267,20 +268,28 @@ class OCPModule(torch.nn.Module):
 
         # Prepare ignore masks (ignore non-selected targets in loss)
         valid_masks = []
+        image_valid = []
         for target_unsel_i in targets_unsel:
+            if "valid" in target_unsel_i:
+                labelled = (F.interpolate(target_unsel_i["valid"][None, None], xyhw_reg.shape[-2:], mode='area')[0] > 0.5).float()
+            else:
+                labelled = torch.ones_like(box_cls[0])
+            image_valid.append(labelled)
+
             if target_unsel_i['labels'].shape[0] == 0:
-                valid_masks.append(torch.ones_like(box_cls[0]))
+                valid_masks.append(labelled)
                 continue
 
             masks = F.interpolate(target_unsel_i['masks'].unsqueeze(1).float(), xyhw_reg.shape[-2:], mode='area') # i, 1, h, w
             masks = (masks > 0.5).float()
 
-            valid_masks.append(1 - masks.sum(0).clamp_max(1.0))
+            valid_masks.append((1 - masks.sum(0).clamp_max(1.0)) * labelled)
 
         targets_xyhw_reg = torch.stack(targets_xyhw_reg)
         targets_masks = torch.stack(targets_masks)
         targets_centers = torch.stack(targets_centers)
         targets_valid = torch.stack(valid_masks)
+        image_valid = torch.stack(image_valid)
 
         # 1. L1 loss for xy_center regression
         xy_reg_loss = (F.l1_loss(xyhw_reg, targets_xyhw_reg, reduction='none') * targets_masks * targets_valid).mean((2,3)).sum()
@@ -289,7 +298,7 @@ class OCPModule(torch.nn.Module):
         cls_loss = (sigmoid_focal_loss(box_cls, targets_masks, alpha=0.25, gamma=2.0, reduction='none') * targets_valid).mean((2,3)).sum()
 
         # 3. Cross entropy / focal loss for center_logits
-        center_loss = (sigmoid_focal_loss(center_logits, targets_centers, alpha=0.25, gamma=2.0, reduction='none')).mean((2,3)).sum()
+        center_loss = (sigmoid_focal_loss(center_logits, targets_centers, alpha=0.25, gamma=2.0, reduction='none') * image_valid).mean((2,3)).sum()
 
         return {
             'center_reg_loss': self.weight_dict['center_reg_loss'] * xy_reg_loss,
@@ -460,8 +469,8 @@ class OCPModule(torch.nn.Module):
 
             valid_mask = (target_i['isthing'] == 1) & \
                          (diag2 > mins) & (diag2 < maxs)
-            target_i_sel = {k: v[valid_mask] for k, v in target_i.items()}
-            target_i_unsel = {k: v[~valid_mask] for k, v in target_i.items()}
+            target_i_sel = select_targets(target_i, valid_mask)
+            target_i_unsel = select_targets(target_i, ~valid_mask)
             targets_sel.append(target_i_sel)
             targets_unsel.append(target_i_unsel)
 

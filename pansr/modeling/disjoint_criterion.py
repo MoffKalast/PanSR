@@ -7,7 +7,7 @@ from detectron2.utils.comm import get_world_size
 import numpy as np
 
 from .criterion import SetCriterion
-from .matching import proposal_aware_matching  # PanSR contribution (3)
+from .matching import proposal_aware_matching, select_targets  # PanSR contribution (3)
 from ..utils.misc import is_dist_avail_and_initialized, nested_tensor_from_tensor_list
 from pansr.utils.box_ops import box_iou, box_cxcywh_to_xyxy
 
@@ -38,8 +38,8 @@ class DisjointSetCriterion(SetCriterion):
 
 
         # Separate FG and BG targets
-        targets_fg = [{k: v[tgt['isthing']] for k,v in tgt.items()} for tgt in targets]
-        targets_bg = [{k: v[~tgt['isthing']] for k,v in tgt.items()} for tgt in targets]
+        targets_fg = [select_targets(tgt, tgt['isthing']) for tgt in targets]
+        targets_bg = [select_targets(tgt, ~tgt['isthing']) for tgt in targets]
 
         # Retrieve the matching between the outputs of the last layer and the targets
         if self.dn != "no" and mask_dict is not None:

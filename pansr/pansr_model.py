@@ -24,7 +24,7 @@ from detectron2.structures import Boxes, ImageList, Instances, BitMasks
 from detectron2.utils.memory import retry_if_cuda_oom
 
 from .modeling.disjoint_criterion import DisjointSetCriterion
-from .modeling.matching import HungarianMatcher
+from .modeling.matching import HungarianMatcher, select_targets
 from .utils import box_ops
 from .classes import load_class_config, build_metadata
 from .postprocess import panoptic_postprocess, query_scores, suppress_duplicates
@@ -304,14 +304,15 @@ class PanSR(nn.Module):
             # mask classification target
             if "instances" in batched_inputs[0]:
                 gt_instances = [x["instances"].to(self.device) for x in batched_inputs]
+                ignores = [x["ignore"].to(self.device) if "ignore" in x else None for x in batched_inputs]
                 if 'detr' in self.data_loader:
                     targets = self.prepare_targets_detr(gt_instances, images)
                 else:
-                    targets = self.prepare_targets(gt_instances, images)
+                    targets = self.prepare_targets(gt_instances, images, ignores)
             else:
                 targets = None
 
-            targets_fg = [{k: v[tgt['isthing']] for k,v in tgt.items()} for tgt in targets]
+            targets_fg = [select_targets(tgt, tgt['isthing']) for tgt in targets]
             outputs,mask_dict = self.sem_seg_head(features,targets=targets_fg)
             # bipartite matching-based loss
             losses = self.criterion(outputs, targets,mask_dict)
@@ -390,10 +391,10 @@ class PanSR(nn.Module):
 
         return levels
 
-    def prepare_targets(self, targets, images):
+    def prepare_targets(self, targets, images, ignores=None):
         h_pad, w_pad = images.tensor.shape[-2:]
         new_targets = []
-        for targets_per_image in targets:
+        for i, targets_per_image in enumerate(targets):
             # pad gt
             h, w = targets_per_image.image_size
             image_size_xyxy = torch.as_tensor([w, h, w, h], dtype=torch.float, device=self.device)
@@ -401,8 +402,13 @@ class PanSR(nn.Module):
             gt_masks = targets_per_image.gt_masks
             padded_masks = torch.zeros((gt_masks.shape[0], h_pad, w_pad), dtype=gt_masks.dtype, device=gt_masks.device)
             padded_masks[:, : gt_masks.shape[1], : gt_masks.shape[2]] = gt_masks
+            valid = torch.zeros((h_pad, w_pad), dtype=torch.float, device=self.device)
+            valid[:h, :w] = 1.0
+            if ignores is not None and ignores[i] is not None:
+                valid[:h, :w] = (~ignores[i]).float()
             new_targets.append(
                 {
+                    "valid": valid,
                     "level": self._get_levels(targets_per_image.gt_boxes.tensor),
                     "isthing": targets_per_image.gt_isthing,
                     "labels": targets_per_image.gt_classes,

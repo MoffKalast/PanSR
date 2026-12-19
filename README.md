@@ -177,8 +177,21 @@ The model's classes are defined by a class config, set with `MODEL.PanSR.CLASS_C
 [`configs/classes/lars_v1.yaml`](configs/classes/lars_v1.yaml), the LaRS v1 classes the released
 models were trained with). Each entry is a model class and the LaRS categories (by name) it covers;
 the order defines the model's class indices, and predictions are written back as the first listed
-LaRS category. Categories listed under `void` are treated as unlabelled. Every category in the
-dataset JSON must be either mapped or void.
+LaRS category. Every category in the dataset JSON must be listed once, under `classes`, `void`
+or `unknown`.
+
+Unlabelled pixels are handled in two ways during training:
+
+- **Ignore**: pixel id 0, plus categories listed under `void`. Every query is trained to predict
+  nothing there, so the model learns to leave it empty. This is used for text overlays, logos and
+  letterbox bars.
+- **Unknown**: categories listed under `unknown` (the `Unknown` label, id 2), crowd regions and
+  the padding added by crop augmentation. These pixels are left out of all mask losses, of the
+  matching cost and of the proposal (OCP) losses, so the model may predict anything there.
+
+For evaluation, the validation ground truth is rewritten once at startup into
+`OUTPUT_DIR/eval_gt/<split>`. Classes become their output LaRS ids, and Unknown and void become
+void, so they are not scored.
 
 ```yaml
 classes:
@@ -228,6 +241,21 @@ The Swin-L ImageNet-22k backbone weights (`swin_large_patch4_window12_384_22k.pk
 Every split under `LARS_ROOT` that has a `panoptic_annotations.json` (or the older
 `mmdet_annotations.json`) is registered as `lars_<split>_panoptic`; to train on several splits list
 them all, e.g. `DATASETS.TRAIN '("lars_train_panoptic", "lars_atlantis_panoptic")'`.
+
+### LaRS 2
+
+`configs/lars/panoptic/pansr_{R50,Swin_L}_lars2.yaml` train on the `train` and `atlantis` splits
+with the LaRS 2 base classes (`configs/classes/lars_v2.yaml`: the LaRS 1 classes without Float,
+10 classes, `NUM_CLASSES` 11) and evaluate on `val`. Copy-paste cutouts must be re-extracted from
+the new training splits:
+
+```bash
+python -m pansr.data.utils.extract_objects \
+    --dataset-dir $LARS_ROOT/train $LARS_ROOT/atlantis \
+    --output-dir $LARS_ROOT/train/objects_v2
+``` To start from the released LaRS 1 weights instead of the
+ImageNet backbone, set `MODEL.WEIGHTS` to that checkpoint. The class head has a different size
+and is skipped when loading, with a warning, while everything else is reused.
 
 ### Stopping and resuming
 

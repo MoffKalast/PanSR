@@ -1,0 +1,12 @@
+_BASE_: pansr_R50.yaml
+OUTPUT_DIR: output/runs/pansr_R50_lars2
+
+DATASETS:
+  TRAIN: ("lars_train_panoptic", "lars_atlantis_panoptic")
+  TEST: ("lars_val_panoptic",)
+
+MODEL:
+  SEM_SEG_HEAD:
+    NUM_CLASSES: 11
+  PanSR:
+    CLASS_CONFIG: "lars_v2.yaml"

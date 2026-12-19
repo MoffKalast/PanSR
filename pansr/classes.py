@@ -16,6 +16,7 @@ LARS_CATEGORIES = {
 	"Animal": {"id": 16, "isthing": True, "color": [255, 39, 43], "semantic": 0},
 	"Float": {"id": 17, "isthing": True, "color": [255, 39, 43], "semantic": 0},
 	"Other": {"id": 19, "isthing": True, "color": [255, 39, 43], "semantic": 0},
+	"Unknown": {"id": 2, "isthing": False, "color": [128, 128, 128], "semantic": 255},
 }
 
 CLASS_CONFIG_DIR = Path(__file__).resolve().parent.parent / "configs" / "classes"
@@ -30,6 +31,7 @@ class ClassConfig:
 	semantic: list
 	lars_to_class: dict
 	void: list
+	unknown: list
 
 	@property
 	def num_classes(self):
@@ -89,12 +91,14 @@ def load_class_config(path):
 		semantic.append(first["semantic"])
 
 	void = list(spec.get("void") or [])
-	both = [v for v in void if v in lars_to_class]
+	unknown = list(spec.get("unknown") or [])
+	listed = list(lars_to_class) + void + unknown
+	twice = sorted({name for name in listed if listed.count(name) > 1})
 
-	if both:
-		raise ValueError("LaRS categories %s are both mapped and void" % both)
+	if twice:
+		raise ValueError("LaRS categories %s appear more than once across classes, void and unknown" % twice)
 
-	return ClassConfig(names, isthing, colors, lars_ids, semantic, lars_to_class, void)
+	return ClassConfig(names, isthing, colors, lars_ids, semantic, lars_to_class, void, unknown)
 
 
 def build_metadata(classes):

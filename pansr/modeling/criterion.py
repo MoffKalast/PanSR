@@ -105,6 +105,20 @@ sigmoid_ce_loss_jit = torch.jit.script(
 )  # type: torch.jit.ScriptModule
 
 
+def weighted_sigmoid_ce_loss(inputs, targets, weights, num_masks):
+    loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
+    return ((loss * weights).sum(1) / weights.sum(1).clamp(min=1)).sum() / num_masks
+
+
+def weighted_dice_loss(inputs, targets, weights, num_masks):
+    inputs = inputs.sigmoid() * weights
+    targets = targets * weights
+    numerator = 2 * (inputs * targets).sum(-1)
+    denominator = inputs.sum(-1) + targets.sum(-1)
+    loss = 1 - (numerator + 1) / (denominator + 1)
+    return loss.sum() / num_masks
+
+
 def calculate_uncertainty(logits):
     """
     We estimate uncerainty as L1 distance between 0.0 and the logit prediction in 'logits' for the
@@ -277,15 +291,22 @@ class SetCriterion(nn.Module):
         target_masks = target_masks.to(src_masks)
         target_masks = target_masks[tgt_idx]
 
+        if "valid" in targets[0]:
+            valid_masks = torch.stack([t["valid"] for t in targets]).to(src_masks)[tgt_idx[0]][:, None]
+        else:
+            valid_masks = torch.ones_like(target_masks[:, None])
+
         # No need to upsample predictions as we are using normalized coordinates :)
         # N x 1 x H x W
         src_masks = src_masks[:, None]
         target_masks = target_masks[:, None]
 
         with torch.no_grad():
+            labelled = F.interpolate(valid_masks, size=src_masks.shape[-2:], mode="bilinear", align_corners=False) > 0.5
+            uncertainty_masks = torch.where(labelled, src_masks.detach(), torch.full_like(src_masks, 30.0))
             # sample point_coords
             point_coords = get_uncertain_point_coords_with_randomness(
-                src_masks,
+                uncertainty_masks,
                 lambda logits: calculate_uncertainty(logits),
                 self.num_points,
                 self.oversample_ratio,
@@ -297,6 +318,11 @@ class SetCriterion(nn.Module):
                 point_coords,
                 align_corners=False,
             ).squeeze(1)
+            point_weights = point_sample(
+                valid_masks,
+                point_coords,
+                align_corners=False,
+            ).squeeze(1)
 
         point_logits = point_sample(
             src_masks,
@@ -305,8 +331,8 @@ class SetCriterion(nn.Module):
         ).squeeze(1)
 
         losses = {
-            "loss_mask": sigmoid_ce_loss_jit(point_logits, point_labels, num_masks),
-            "loss_dice": dice_loss_jit(point_logits, point_labels, num_masks),
+            "loss_mask": weighted_sigmoid_ce_loss(point_logits, point_labels, point_weights, num_masks),
+            "loss_dice": weighted_dice_loss(point_logits, point_labels, point_weights, num_masks),
         }
 
         del src_masks

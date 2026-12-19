@@ -8,7 +8,7 @@ These cutouts are consumed by the copy-paste augmentation during training
 (``INPUT.COPY_PASTE.OBJECTS_DIR``). See the README's Training section.
 
     python -m pansr.data.utils.extract_objects \
-        --dataset-dir $LARS_ROOT/train \
+        --dataset-dir $LARS_ROOT/train $LARS_ROOT/atlantis \
         --output-dir $LARS_ROOT/train/objects_v2
 """
 
@@ -58,8 +58,8 @@ def mask2bbox(mask):
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--dataset-dir', required=True,
-                    help="LaRS train split dir (contains images/, panoptic_masks/, and the annotations file)")
+    ap.add_argument('--dataset-dir', required=True, nargs='+',
+                    help="One or more LaRS split dirs (each contains images/, panoptic_masks/, and the annotations file)")
     ap.add_argument('--output-dir', required=True,
                     help="Where to write the per-category object cutouts (e.g. $LARS_ROOT/train/objects_v2)")
     ap.add_argument('--ann-file', default=ANN_FILE, help=f"Annotations file name (default: {ANN_FILE})")
@@ -72,7 +72,12 @@ def main():
     args = parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
 
-    with open(osp.join(args.dataset_dir, args.ann_file), 'r') as f:
+    for dataset_dir in args.dataset_dir:
+        extract(dataset_dir, args)
+
+
+def extract(dataset_dir, args):
+    with open(osp.join(dataset_dir, args.ann_file), 'r') as f:
         annotations = json.load(f)
 
     id2img = {img['id']: img for img in annotations['images']}
@@ -81,11 +86,11 @@ def main():
     for annotation in tqdm(annotations['annotations']):
         filename = id2img[annotation['image_id']]['file_name']
         name = osp.splitext(filename)[0]
-        image_path = os.path.join(args.dataset_dir, IMG_DIR, filename)
+        image_path = os.path.join(dataset_dir, IMG_DIR, filename)
         image = np.array(Image.open(image_path))
 
         mask_filename = annotation['file_name']
-        mask_path = os.path.join(args.dataset_dir, MASK_DIR, mask_filename)
+        mask_path = os.path.join(dataset_dir, MASK_DIR, mask_filename)
         mask = rgb2id(np.array(Image.open(mask_path)))
 
         for segment_info in annotation['segments_info']:
