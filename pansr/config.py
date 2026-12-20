@@ -111,6 +111,11 @@ def add_pansr_config(cfg):
     cfg.MODEL.PanSR.OBJECT_CENTRIC_MASK.DILATE_AMOUNT = 0.1  # Dilate the bounding box a bit
     cfg.MODEL.PanSR.OBJECT_CENTRIC_MASK.MIN_DILATE_PX = 2    # Minimum dilation [px in output stride (4)]
 
+    cfg.MODEL.PanSR.MULTI_ROUTE = CN()
+    cfg.MODEL.PanSR.MULTI_ROUTE.ENABLED = False
+    cfg.MODEL.PanSR.MULTI_ROUTE.TOPK = 6
+    cfg.MODEL.PanSR.MULTI_ROUTE.THRESHOLD = 0.4
+
 
     # MSDeformAttn encoder configs
     cfg.MODEL.SEM_SEG_HEAD.DEFORMABLE_TRANSFORMER_ENCODER_IN_FEATURES = ["res3", "res4", "res5"]

@@ -102,7 +102,7 @@ class TransformerDecoder(nn.Module):
                 level_start_index: Optional[Tensor] = None,  # num_levels
                 spatial_shapes: Optional[Tensor] = None,  # bs, num_levels, 2
                 valid_ratios: Optional[Tensor] = None,
-
+                o2m: bool = False,
                 ):
         """
         Input:
@@ -146,7 +146,8 @@ class TransformerDecoder(nn.Module):
                 memory_pos=pos,
 
                 self_attn_mask=tgt_mask,
-                cross_attn_mask=memory_mask
+                cross_attn_mask=memory_mask,
+                o2m=o2m,
             )
 
             # iter update
@@ -175,6 +176,7 @@ class DeformableTransformerDecoderLayer(nn.Module):
                  n_levels=4, n_heads=8, n_points=4,
                  use_deformable_box_attn=False,
                  key_aware_type=None,
+                 o2m_ffn=False,
                  ):
         super().__init__()
 
@@ -199,6 +201,9 @@ class DeformableTransformerDecoderLayer(nn.Module):
         self.dropout4 = nn.Dropout(dropout)
         self.norm3 = nn.LayerNorm(d_model)
 
+        self.linear1_o2m = nn.Linear(d_model, d_ffn) if o2m_ffn else None
+        self.linear2_o2m = nn.Linear(d_ffn, d_model) if o2m_ffn else None
+
         self.key_aware_type = key_aware_type
         self.key_aware_proj = None
 
@@ -211,11 +216,20 @@ class DeformableTransformerDecoderLayer(nn.Module):
     def with_pos_embed(tensor, pos):
         return tensor if pos is None else tensor + pos
 
-    def forward_ffn(self, tgt):
-        tgt2 = self.linear2(self.dropout3(self.activation(self.linear1(tgt))))
+    def forward_ffn(self, tgt, o2m=False):
+        linear1, linear2 = (self.linear1_o2m, self.linear2_o2m) if o2m else (self.linear1, self.linear2)
+        tgt2 = linear2(self.dropout3(self.activation(linear1(tgt))))
         tgt = tgt + self.dropout4(tgt2)
         tgt = self.norm3(tgt)
         return tgt
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        if self.linear1_o2m is not None and prefix + "linear1_o2m.weight" not in state_dict and prefix + "linear1.weight" in state_dict:
+            for name in ("linear1", "linear2"):
+                for param in ("weight", "bias"):
+                    state_dict[f"{prefix}{name}_o2m.{param}"] = state_dict[f"{prefix}{name}.{param}"].clone()
+
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     @autocast(enabled=False)
     def forward(self,
@@ -236,6 +250,7 @@ class DeformableTransformerDecoderLayer(nn.Module):
                 # sa
                 self_attn_mask: Optional[Tensor] = None,  # mask used for self-attention
                 cross_attn_mask: Optional[Tensor] = None,  # mask used for cross-attention
+                o2m: bool = False,
                 ):
         """
         Input:
@@ -265,7 +280,7 @@ class DeformableTransformerDecoderLayer(nn.Module):
         tgt = self.norm1(tgt)
 
         # ffn
-        tgt = self.forward_ffn(tgt)
+        tgt = self.forward_ffn(tgt, o2m)
 
         return tgt
 

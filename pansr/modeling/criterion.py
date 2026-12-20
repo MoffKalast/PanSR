@@ -136,6 +136,37 @@ def calculate_uncertainty(logits):
     return -(torch.abs(gt_class_logits))
 
 
+@torch.no_grad()
+def ignored_box_fraction(boxes, ignore_sum):
+    h, w = ignore_sum.shape[0] - 1, ignore_sum.shape[1] - 1
+    xyxy = box_ops.box_cxcywh_to_xyxy(boxes.detach().float()) * boxes.new_tensor([w, h, w, h], dtype=torch.float)
+    x0, y0, x1, y1 = xyxy.round().long().unbind(-1)
+    x0, x1 = x0.clamp(0, w), x1.clamp(0, w)
+    y0, y1 = y0.clamp(0, h), y1.clamp(0, h)
+    x1, y1 = torch.maximum(x0, x1), torch.maximum(y0, y1)
+    ignored = ignore_sum[y1, x1] - ignore_sum[y0, x1] - ignore_sum[y1, x0] + ignore_sum[y0, x0]
+    return ignored / ((x1 - x0) * (y1 - y0)).clamp(min=1)
+
+
+def unmatched_query_weights(outputs, targets, max_ignored=0.5):
+    if "ignore_sum" not in targets[0]:
+        return outputs
+
+    weights = torch.stack([(ignored_box_fraction(boxes, t["ignore_sum"]) <= max_ignored).float() for boxes, t in zip(outputs["pred_boxes"], targets)])
+    return dict(outputs, query_weights=weights)
+
+
+@torch.no_grad()
+def unmatched_stuff_weights(outputs, targets, max_ignored=0.5):
+    if "valid" not in targets[0]:
+        return outputs
+
+    masks = (outputs["pred_masks"].detach() > 0).float()
+    ignored = 1 - F.interpolate(torch.stack([t["valid"] for t in targets])[:, None], size=masks.shape[-2:], mode="area")
+    fraction = (masks * ignored).sum((2, 3)) / masks.sum((2, 3)).clamp(min=1)
+    return dict(outputs, query_weights=(fraction <= max_ignored).float())
+
+
 class SetCriterion(nn.Module):
     """This class computes the loss for DETR.
     The process happens in two steps:
@@ -190,7 +221,7 @@ class SetCriterion(nn.Module):
 
         # Per-object cls weights
         target_cls_weights_o = torch.cat([t["cls_weights"][J] for t, (_, J) in zip(targets, indices)]).type(src_logits.dtype)
-        target_cls_weights = torch.full(src_logits.shape[:2], 1., dtype=src_logits.dtype, device=src_logits.device)
+        target_cls_weights = outputs["query_weights"].to(src_logits.dtype).clone() if "query_weights" in outputs else torch.full(src_logits.shape[:2], 1., dtype=src_logits.dtype, device=src_logits.device)
         target_cls_weights[idx] = target_cls_weights_o
 
         loss_ce = F.cross_entropy(src_logits.transpose(1, 2), target_classes, self.empty_weight, reduction='none')
@@ -215,7 +246,7 @@ class SetCriterion(nn.Module):
 
         # Per-object cls weights
         target_cls_weights_o = torch.cat([t["cls_weights"][J] for t, (_, J) in zip(targets, indices)]).to(src_logits.dtype)
-        target_cls_weights = torch.full(src_logits.shape[:2], 1., dtype=src_logits.dtype, device=src_logits.device)
+        target_cls_weights = outputs["query_weights"].to(src_logits.dtype).clone() if "query_weights" in outputs else torch.full(src_logits.shape[:2], 1., dtype=src_logits.dtype, device=src_logits.device)
         target_cls_weights[idx] = target_cls_weights_o
 
         target_classes_onehot = torch.zeros([src_logits.shape[0], src_logits.shape[1], src_logits.shape[2]+1],

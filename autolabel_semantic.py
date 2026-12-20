@@ -107,10 +107,10 @@ def main():
 	parser.add_argument("--object-threshold", type=float, default=0.0)
 	parser.add_argument("--overlap-threshold", type=float, default=0.0)
 	parser.add_argument("--chunk-size", type=int, default=8)
-	parser.add_argument("--box-nms", type=float, default=0.75, help="Box IoU NMS among thing queries, 1 disables.")
-	parser.add_argument("--mask-nms", type=float, default=0.8, help="Suppress a thing query when this fraction of its mask is covered by a higher-scoring one, 1 disables.")
-	parser.add_argument("--merge-contact", type=float, default=0.15, help="Fraction of a fragment's border that must touch the larger instance it merges into.")
-	parser.add_argument("--merge-evidence", type=float, default=0.3, help="Mean unclipped mask probability of the larger instance over the fragment needed to merge, 1 disables merging.")
+	parser.add_argument("--box-nms", type=float, default=None, help="Box IoU NMS among thing queries, 1 disables. Default: the model config's value.")
+	parser.add_argument("--mask-nms", type=float, default=None, help="Suppress a thing query when this fraction of its mask is covered by a higher-scoring one, 1 disables. Default: the model config's value.")
+	parser.add_argument("--merge-contact", type=float, default=None, help="Fraction of a fragment's border that must touch the larger instance it merges into. Default: the model config's value.")
+	parser.add_argument("--merge-evidence", type=float, default=None, help="Mean unclipped mask probability of the larger instance over the fragment needed to merge, 1 disables merging. Default: the model config's value.")
 	parser.add_argument("--fill-void", type=float, default=0.1, help="Give pixels that would be void to their best query (the per-pixel winner, or the best kept stuff query) where its score x mask probability is at least this. Negative disables.")
 	parser.add_argument("--max-side", type=int, default=1920, help="Images with a longer side are downscaled before inference; labels are scaled back to the original size.")
 	parser.add_argument("--min-side", type=int, default=480, help="Give up on an image when out-of-memory retries would shrink its longer side below this.")
@@ -133,6 +133,10 @@ def main():
 
 	hf = load_pansr(args.model, args.config)
 	model = hf.model.to(hf.cfg.MODEL.DEVICE).eval()
+
+	for name in ("box_nms", "mask_nms", "merge_contact", "merge_evidence"):
+		if getattr(args, name) is None:
+			setattr(args, name, getattr(model, name))
 
 	for path in tqdm(paths, mininterval=60):
 		rel = path.relative_to(root).with_suffix(".png")

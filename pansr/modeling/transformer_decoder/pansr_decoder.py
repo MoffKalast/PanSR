@@ -76,6 +76,7 @@ class PanSRDecoder(nn.Module):
             object_centric_mask: bool = False,
             ocm_min_px: float = 2,
             ocm_dilate: float = 0.1,
+            multi_route: bool = False,
     ):
         """
         NOTE: this interface is experimental.
@@ -135,6 +136,7 @@ class PanSRDecoder(nn.Module):
         self.object_centric_mask = object_centric_mask
         self.ocm_min_px = ocm_min_px
         self.ocm_dilate = ocm_dilate
+        self.multi_route = multi_route
 
         # learnable query features
         if not two_stage or self.learn_tgt:
@@ -167,7 +169,7 @@ class PanSRDecoder(nn.Module):
         self.decoder_norm = decoder_norm = nn.LayerNorm(hidden_dim)
         decoder_layer = DeformableTransformerDecoderLayer(hidden_dim, dim_feedforward,
                                                           dropout, activation,
-                                                          self.num_feature_levels, nhead, dec_n_points)
+                                                          self.num_feature_levels, nhead, dec_n_points, o2m_ffn=multi_route)
         self.decoder = TransformerDecoder(decoder_layer, self.num_layers, decoder_norm,
                                           return_intermediate=return_intermediate_dec,
                                           d_model=hidden_dim, query_dim=query_dim,
@@ -223,6 +225,7 @@ class PanSRDecoder(nn.Module):
         ret["object_centric_mask"] = cfg.MODEL.PanSR.OBJECT_CENTRIC_MASK.ENABLED
         ret["ocm_min_px"] = cfg.MODEL.PanSR.OBJECT_CENTRIC_MASK.MIN_DILATE_PX
         ret["ocm_dilate"] = cfg.MODEL.PanSR.OBJECT_CENTRIC_MASK.DILATE_AMOUNT
+        ret["multi_route"] = cfg.MODEL.PanSR.MULTI_ROUTE.ENABLED
 
         return ret
 
@@ -374,6 +377,7 @@ class PanSRDecoder(nn.Module):
         is_bg = torch.cat([bg_is_bg, is_bg])
 
         padding_mask = F.pad(prop_padding_masks, (self.num_bg_queries, 0)) # Extend padding mask to BG
+        route_queries = (tgt, refpoint_embed, padding_mask, is_bg)
 
         # Prepare mask-conditioned queries — contribution (4), see pansr/modeling/mask_conditioned_queries.py
         tgt_mask = None
@@ -457,6 +461,9 @@ class PanSRDecoder(nn.Module):
         if self.two_stage:
             out['interm_outputs'] = interm_outputs
 
+        if self.multi_route and self.training:
+            out['o2m_outputs'] = self.forward_o2m_route(route_queries, mask_features, src_flatten, mask_flatten, level_start_index, spatial_shapes, valid_ratios)
+
         if self.training:
             out['ocp_losses'] = ocp_losses
 
@@ -464,6 +471,33 @@ class PanSRDecoder(nn.Module):
 
 
         return out, mask_dict
+
+    def forward_o2m_route(self, route_queries, mask_features, src_flatten, mask_flatten, level_start_index, spatial_shapes, valid_ratios):
+        tgt, refpoint_embed, padding_mask, is_bg = route_queries
+        hs, references = self.decoder(
+            tgt=tgt.transpose(0, 1),
+            memory=src_flatten.transpose(0, 1),
+            memory_key_padding_mask=mask_flatten,
+            pos=None,
+            refpoints_unsigmoid=refpoint_embed.transpose(0, 1),
+            level_start_index=level_start_index,
+            spatial_shapes=spatial_shapes,
+            valid_ratios=valid_ratios,
+            tgt_key_padding_mask=padding_mask,
+            o2m=True,
+        )
+        boxes = self.pred_box(references, hs)
+        outputs = []
+
+        for i, (output, refpoint) in enumerate(zip(hs, boxes)):
+            last = i == len(hs) - 1
+            outputs_class, outputs_mask = self.forward_prediction_heads(output.transpose(0, 1), mask_features, refpoint, is_bg=is_bg, pred_mask=last)
+            outputs.append({'pred_logits': outputs_class[:, ~is_bg], 'pred_boxes': refpoint[:, ~is_bg]})
+
+            if last:
+                outputs[-1]['pred_masks'] = outputs_mask[:, ~is_bg]
+
+        return outputs
 
     def forward_prediction_heads(self, output, mask_features, ref_points, is_bg, pred_mask=True, return_raw=False):
         decoder_output = self.decoder_norm(output)

@@ -217,7 +217,8 @@ Thing queries are de-duplicated and fragments merged before the panoptic map is 
 | `FILL_VOID` / `--fill-void` | 0.1 | Pixels that would be void go to their best query when its score × mask probability is at least this. Negative disables. |
 
 `--box-nms 0.75 --mask-nms 1 --merge-evidence 1 --fill-void -1` reproduces the previous behaviour, apart from stuff
-queries no longer suppressing things.
+queries no longer suppressing things. The autolabel scripts take `--box-nms`, `--mask-nms`, `--merge-contact` and
+`--merge-evidence` from the model's config unless given, so a Mr. PanSR model (below) runs without suppression by default.
 
 ## Training
 
@@ -253,9 +254,35 @@ the new training splits:
 python -m pansr.data.utils.extract_objects \
     --dataset-dir $LARS_ROOT/train $LARS_ROOT/atlantis \
     --output-dir $LARS_ROOT/train/objects_v2
-``` To start from the released LaRS 1 weights instead of the
+```
+
+To start from the released LaRS 1 weights instead of the
 ImageNet backbone, set `MODEL.WEIGHTS` to that checkpoint. The class head has a different size
 and is skipped when loading, with a warning, while everything else is reused.
+
+### Mr. PanSR (multi-route training)
+
+With `MODEL.PanSR.MULTI_ROUTE.ENABLED True`, training follows the multi-route scheme of
+[Mr. DETR](https://arxiv.org/abs/2412.10028) so that the model no longer needs duplicate suppression:
+
+- The thing queries of every decoder layer are matched one-to-one (PanSR's recovery of extra
+  positives is turned off there; the OCP proposal stage keeps it). This is the only route used at inference.
+- During training, the same queries also run through the decoder a second time, with a separate
+  feed-forward network in each layer, and are trained one-to-many: up to `MULTI_ROUTE.TOPK` (6)
+  queries per object, scored by 0.8 × box IoU + 0.2 × class probability, at least
+  `MULTI_ROUTE.THRESHOLD` (0.4), plus one query per object from a Hungarian assignment on that score,
+  so every object gets its own query. Class and box losses apply on
+  every layer, mask losses on the last.
+
+The extra feed-forward networks are copied from the existing ones when a checkpoint without them is
+loaded, so a PanSR checkpoint can be fine-tuned directly:
+
+```bash
+python train_net.py --num-gpus 4 --config-file configs/lars/panoptic/mr_pansr_Swin_B_lars2.yaml \
+    MODEL.WEIGHTS output/runs/pansr_Swin_B_lars2/model_final.pth
+```
+
+`mr_pansr_Swin_B_lars2.yaml` switches box NMS, mask suppression and fragment merging off for evaluation.
 
 ### Stopping and resuming
 

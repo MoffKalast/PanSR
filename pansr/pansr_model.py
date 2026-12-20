@@ -203,6 +203,10 @@ class PanSR(nn.Module):
                 aux_weight_dict.update({k + f"_bg_{i}": v for k, v in weight_dict_base.items()})
                 aux_weight_dict.update({k + f"_dn_{i}": v for k, v in weight_dict_base.items()})
             weight_dict.update(aux_weight_dict)
+
+        if cfg.MODEL.PanSR.MULTI_ROUTE.ENABLED:
+            for i in range(cfg.MODEL.PanSR.DEC_LAYERS):
+                weight_dict.update({k + f"_o2m_{i}": v for k, v in weight_dict_base.items()})
         if cfg.MODEL.PanSR.BOX_LOSS:
             losses = ["labels", "masks","boxes"]
         else:
@@ -222,6 +226,9 @@ class PanSR(nn.Module):
             bg_losses=bg_losses,
             num_bg_queries=cfg.MODEL.PanSR.NUM_BG_QUERIES,
             importance_sample_ratio=cfg.MODEL.PanSR.IMPORTANCE_SAMPLE_RATIO,
+            multi_route=cfg.MODEL.PanSR.MULTI_ROUTE.ENABLED,
+            o2m_topk=cfg.MODEL.PanSR.MULTI_ROUTE.TOPK,
+            o2m_threshold=cfg.MODEL.PanSR.MULTI_ROUTE.THRESHOLD,
             dn=cfg.MODEL.PanSR.MASK_COND_QUERIES.MODE,
             dn_losses=dn_losses,
             panoptic_on=cfg.MODEL.PanSR.PANO_BOX_LOSS,
@@ -406,9 +413,11 @@ class PanSR(nn.Module):
             valid[:h, :w] = 1.0
             if ignores is not None and ignores[i] is not None:
                 valid[:h, :w] = (~ignores[i]).float()
+            ignore_sum = F.pad((1 - valid).cumsum(0).cumsum(1), (1, 0, 1, 0))
             new_targets.append(
                 {
                     "valid": valid,
+                    "ignore_sum": ignore_sum,
                     "level": self._get_levels(targets_per_image.gt_boxes.tensor),
                     "isthing": targets_per_image.gt_isthing,
                     "labels": targets_per_image.gt_classes,

@@ -73,8 +73,41 @@ def proposal_aware_matching(indices, outputs, targets, iou_matrices, min_iou=0.2
     return new_indices
 
 
+@torch.no_grad()
+def one_to_many_matching(outputs, targets, topk=6, threshold=0.4):
+    indices = []
+
+    for logits, boxes, target in zip(outputs["pred_logits"], outputs["pred_boxes"], targets):
+        if len(target["labels"]) == 0:
+            empty = torch.zeros(0, dtype=torch.int64)
+            indices.append((empty, empty))
+            continue
+
+        iou, _ = box_iou(box_cxcywh_to_xyxy(boxes.float()), box_cxcywh_to_xyxy(target["boxes"].float()))
+        quality = 0.8 * iou + 0.2 * logits.float().sigmoid()[:, target["labels"]]
+        best, gt = quality.max(1)
+        positive = best >= threshold
+        rows, cols = linear_sum_assignment(quality.cpu().numpy(), maximize=True)
+        positive[rows] = True
+        gt[rows] = torch.as_tensor(cols, device=gt.device)
+
+        pred = positive.nonzero().squeeze(1)
+        gt = gt[pred]
+        order = quality[pred, gt].argsort(descending=True)
+        pred, gt = pred[order], gt[order]
+        order = gt.argsort(stable=True)
+        pred, gt = pred[order], gt[order]
+
+        _, inverse, counts = gt.unique_consecutive(return_inverse=True, return_counts=True)
+        rank = torch.arange(len(gt), device=gt.device) - (counts.cumsum(0) - counts)[inverse]
+        keep = rank < topk
+        indices.append((pred[keep].cpu(), gt[keep].cpu()))
+
+    return indices
+
+
 def select_targets(target, keep):
-    return {k: v if k == "valid" else v[keep] for k, v in target.items()}
+    return {k: v if k in ("valid", "ignore_sum") else v[keep] for k, v in target.items()}
 
 
 def batch_dice_loss(inputs: torch.Tensor, targets: torch.Tensor):
